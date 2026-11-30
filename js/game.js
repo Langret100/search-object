@@ -21,7 +21,7 @@ const OPEN=[
 ].map(a=>({key:a[0],name:a[1],desc:a[2],emoji:a[3],prompt:a[4],group:'확장 탐지 (추가 학습 없음)',kind:'open'}));
 const CLIP=OPEN; // Preserve older selection paths while removing CLIP inference.
 const RECOMMENDED=['pencil','pen','eraser','a4paper','bottle','box','jump_rope','basket','sports ball','shuttlecock','traffic_cone'];
-const DEFAULT={mode:'general',clipMode:'on',openModel:'mobileclip',duration:60,hold:0.65,rerollCount:1,tts:true,sfx:true,sfxVolume:0.68,autoReturn:true,enabled:RECOMMENDED};
+const DEFAULT={mode:'general',clipMode:'on',openModel:'mobileclip',duration:60,hold:2.0,rerollCount:1,tts:true,sfx:true,sfxVolume:0.68,autoReturn:true,enabled:RECOMMENDED};
 const OPEN_DETECTOR_MODELS={mobileclip:'Xenova/mobileclip_s0'};
 const OPEN_MODEL_LABELS={mobileclip:'MobileCLIP-S0 (경량)'};
 const MIN_SAMPLES=5; // require several distinct views and a negative/background class
@@ -44,7 +44,7 @@ async function initializeLocalModel(){
   if(!response.ok){if(LOCAL_ONLY)throw Error('전용 모델 명세가 없습니다');return false;}
   const manifest=await response.json();
   if(manifest.format!=='onnx-mobilenet-v3-small-v1'||!Array.isArray(manifest.labels)||manifest.labels.length<3)throw Error('전용 AI 모델 목록이 잘못되었습니다');
-  if(new Set(manifest.labels).size!==manifest.labels.length||manifest.input_size!==224||!Number.isFinite(manifest.min_score)||manifest.min_score<.68||manifest.min_score>1||!Number.isFinite(manifest.min_margin)||manifest.min_margin<.15||manifest.min_margin>1)throw Error('전용 AI 판정 규격이 잘못되었습니다');
+  if(new Set(manifest.labels).size!==manifest.labels.length||manifest.input_size!==224||!Number.isFinite(manifest.min_score)||manifest.min_score<0||manifest.min_score>1||!Number.isFinite(manifest.min_margin)||manifest.min_margin<0||manifest.min_margin>1)throw Error('전용 AI 판정 규격이 잘못되었습니다');
   if(!manifest.labels.includes('__background__'))throw Error('전용 AI에 배경 거부 클래스가 없습니다');
   if(LOCAL_ONLY&&manifest.labels.length!==COCO.length+OPEN.length+1)throw Error('38종 전용 모델이 필요합니다');
   if(!manifest.labels.every(k=>k==='__background__'||[...COCO,...OPEN].some(o=>o.key===k)))throw Error('등록되지 않은 물품의 학습 데이터입니다');
@@ -89,7 +89,8 @@ config.sfx=config.sfx!==false;config.sfxVolume=Math.min(1,Math.max(0,Number.isFi
 if(config.catalogVersion!==31){config.enabled=[...RECOMMENDED];config.clipMode='on';config.catalogVersion=31;saveConfig();}
 if(!Object.keys(OPEN_DETECTOR_MODELS).includes(config.openModel))config.openModel='mobileclip';
 config.duration=Number.isFinite(+config.duration)?Math.min(180,Math.max(15,+config.duration)):60;
-config.hold=Number.isFinite(+config.hold)?Math.min(3,Math.max(.2,+config.hold)):.65;
+config.hold=Number.isFinite(+config.hold)?Math.min(3,Math.max(.2,+config.hold)):2.0;
+if(config.holdRuleVersion!==2){config.hold=2.0;config.holdRuleVersion=2;saveConfig();}
 config.rerollCount=Number.isFinite(+config.rerollCount)?Math.min(3,Math.max(0,Math.floor(+config.rerollCount))):1;
 const MODEL_READY_TIMEOUT_MS=90000; // first-time model download only
 function withDeadline(task,ms,label){let timer;return Promise.race([task,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(label+' 시간 초과. 인터넷 및 외부 모델 서버 접속을 확인하세요.')),ms)})]).finally(()=>clearTimeout(timer))}
@@ -100,13 +101,13 @@ let lastPred=[],lastCustom=[],lastClip=[],lastLocal=[],lastInferenceAt=0,detecto
 let spinTimers=[],spinVersion=0,robotSpeechTimer=null,cameraSession=0,inferenceFailures=0,lastVideoTime=-1,lastPredictedVideoTime=-1,lastFrameHealthyAt=0,activeInferenceSince=0,latestPredictionId=0,lastTrainingFrameAt=0;
 let cameraPromise=null, inferenceJob=null, inferenceStuck=false, modelUnderlying=null;
 let openWorker=null,openPending=new Map(),openSeq=0,openRequestedId='',openFailure=null,openState='idle',openGeneration=0;
-let lastPositiveAt=0; // A long gap cannot count as continuous recognition
+let lastPositiveAt=0,recentVotes=[]; // Rolling 2s window of top-4 candidate scores
 let renderFps=0,frameSample=0,frameSampleAt=performance.now(),lastOpenInferenceMs=0,openPredictionCount=0;
 function recordRenderFps(t){frameSample++;if(t-frameSampleAt>=1200){renderFps=Math.round(frameSample*1000/(t-frameSampleAt));frameSample=0;frameSampleAt=t}requestAnimationFrame(recordRenderFps)}
 requestAnimationFrame(recordRenderFps);
 let timeWarning30=false,timeWarning10=false;
 const isLiveCamera=()=>Boolean(camReady&&stream?.getVideoTracks()?.some(t=>t.readyState==='live')&&$('video').readyState>=2);
-function invalidatePredictions(){++latestPredictionId;lastPred=[];lastCustom=[];lastClip=[];lastLocal=[];lastInferenceAt=0;holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;}
+function invalidatePredictions(){++latestPredictionId;lastPred=[];lastCustom=[];lastClip=[];lastLocal=[];recentVotes=[];lastInferenceAt=0;holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;}
 
 // Locally bundled original sound effects: no CDN, autoplay only after a player gesture.
 const SOUND_NAMES=['tap','spin_start','spin_tick','reroll','select','camera','recognize','warning30','warning10','error','fail','success','start'];
@@ -273,11 +274,11 @@ async function confirm(){
   } catch(e){modelError('미션 AI',e);phase='selection';updateButtons();$('feedback').textContent='AI 준비 실패: '+String(e.message||e).slice(0,110)+' · 설정의 AI 테스트에서 재시도해 줘.';return}
   if(phase!=='preparing')return;
   if(!isLiveCamera()){phase='selection';updateButtons();$('feedback').textContent='카메라가 준비되지 않았습니다. 다시 연결해 주세요.';return}
-  phase='playing';playSfx('start');inferenceFailures=0;lastVideoTime=-1;lastPredictedVideoTime=-1;lastFrameHealthyAt=performance.now();holdStart=0;holdKey='';confirmedFrames=0;lastInferenceAt=0;lastPred=[];lastCustom=[];lastClip=[];lastLocal=[];lastPositiveAt=0;timerDeadline=performance.now()+config.duration*1000;
+  phase='playing';playSfx('start');inferenceFailures=0;lastVideoTime=-1;lastPredictedVideoTime=-1;lastFrameHealthyAt=performance.now();holdStart=0;holdKey='';confirmedFrames=0;lastInferenceAt=0;lastPred=[];lastCustom=[];lastClip=[];lastLocal=[];recentVotes=[];lastPositiveAt=0;timerDeadline=performance.now()+config.duration*1000;
   robot('search');setSpeech(`찾을 물건은 ${chosen.name}! 카메라에 보여줘! 시작!`,true);
   $('feedback').textContent=`찾을 물건: ${chosen.name} · ${chosen.kind==='open'?'화면 중앙에 크게 보여줘!':'카메라에 보여줘!'}`;startTimer();updateButtons();
 }
-function startTimer(){stopTimer();timeWarning30=false;timeWarning10=false;function tick(){if(phase!=='playing')return;if(activeInferenceSince&&performance.now()-activeInferenceSince>INFERENCE_TIMEOUT_MS){pauseForInferenceError('AI 응답이 너무 오래 걸려 미션을 중단했어. 다시 시도해 줘.');return}const t=Math.max(0,Math.ceil((timerDeadline-performance.now())/1000));$('clock').textContent=`${String(Math.floor(t/60)).padStart(2,'0')}:${String(t%60).padStart(2,'0')}`;$('clock').parentElement.classList.toggle('urgent',t<=10);
+function startTimer(){stopTimer();timeWarning30=false;timeWarning10=false;function tick(){if(phase!=='playing')return;if(activeInferenceSince&&performance.now()-activeInferenceSince>INFERENCE_TIMEOUT_MS){pauseForInferenceError('AI 응답이 너무 오래 걸려 미션을 중단했어. 다시 시도해 줘.');return}if(holdStart>0&&holdKey===chosen?.key){const holdMs=Math.max(400,config.hold*1000);$('progressFill').style.width=Math.min(98,100*(performance.now()-holdStart)/holdMs)+'%';}const t=Math.max(0,Math.ceil((timerDeadline-performance.now())/1000));$('clock').textContent=`${String(Math.floor(t/60)).padStart(2,'0')}:${String(t%60).padStart(2,'0')}`;$('clock').parentElement.classList.toggle('urgent',t<=10);
  if(t>0&&t<=30&&!timeWarning30&&config.duration>35){timeWarning30=true;playSfx('warning30');$('feedback').textContent='⏳ 30초 남았어! 물건을 찾아줘!';setSpeech('30초 남았어! 주변을 잘 찾아봐!',true)}
  if(t>0&&t<=10&&!timeWarning10){timeWarning10=true;playSfx('warning10');$('feedback').textContent='🚨 10초 남았어! 물건을 보여줘!';setSpeech('이제 10초! 서둘러서 물건을 보여줘!',true)}
  if(t===0)finish(false)}tick();if(phase==='playing')timerTask=setInterval(tick,120)}
@@ -286,14 +287,14 @@ function pauseForInferenceError(message){
  latestPredictionId++;
  if(phase!=='playing')return;
  stopTimer();playSfx('error');activeInferenceSince=0;phase='selection';lastPred=[];lastCustom=[];lastClip=[];
- holdStart=0;confirmedFrames=0;holdKey='';lastInferenceAt=0;
+ holdStart=0;confirmedFrames=0;holdKey='';recentVotes=[];lastInferenceAt=0;
  $('progressFill').style.width='0%';
  $('feedback').textContent=message;
  $('engineStatus').textContent='인식 중단 · 재시도 가능';
  robot('think');updateButtons();
 }
 
-function stopRound(){invalidatePredictions();lastVideoTime=-1;lastPredictedVideoTime=-1;activeInferenceSince=0;lastInferenceAt=0;lastPred=[];lastCustom=[];lastClip=[];cancelSpin();stopTimer();if(returnTimeout){clearTimeout(returnTimeout);returnTimeout=null}holdStart=0;holdKey='';confirmedFrames=0;$('progressFill').style.width='0%'}
+function stopRound(){invalidatePredictions();lastVideoTime=-1;lastPredictedVideoTime=-1;activeInferenceSince=0;lastInferenceAt=0;lastPred=[];lastCustom=[];lastClip=[];recentVotes=[];cancelSpin();stopTimer();if(returnTimeout){clearTimeout(returnTimeout);returnTimeout=null}holdStart=0;holdKey='';confirmedFrames=0;$('progressFill').style.width='0%'}
 function confetti(){let el=$('confetti');el.replaceChildren();const colors=['#ffce19','#46e6ff','#fd51bd','#76fb86','#fff'];for(let i=0;i<125;i++){let p=document.createElement('div');p.className='particle';p.style.setProperty('--x',Math.random()*100+'%');p.style.setProperty('--dx',(Math.random()-.5)*300+'px');p.style.setProperty('--rot',Math.random()*180+'deg');p.style.setProperty('--dur',(1.6+Math.random()*2.4)+'s');p.style.setProperty('--color',colors[Math.floor(Math.random()*colors.length)]);p.style.animationDelay=(Math.random()*1.3)+'s';el.appendChild(p)}}
 function finish(win){if(phase!=='playing')return;phase='finished';stopRound();robot(win?'success':'fail');playSfx(win?'success':'fail');$('resultMedal').textContent=win?'🏆':'⏰';$('resultTitle').textContent=win?'성공!':'시간 초과!';$('resultDetail').textContent=win?`${chosen.name} 찾기 성공! 멋진 탐정이야!`:'괜찮아! 다시 도전해 보자!';$('result').classList.remove('hidden');if(win)confetti();setSpeech(win?'성공! 정답이야! 정말 잘 찾았어!':'아쉽다! 시간이 끝났어. 괜찮아, 다음엔 꼭 찾아보자!',true);updateButtons();if(config.autoReturn)returnTimeout=setTimeout(resetGame,7000)}
 function resetGame(){stopRound();$('detected').textContent='아직 없음';showCandidates([],'relative');$('engineStatus').textContent=camReady?'카메라 연결됨':'카메라 대기';phase='idle';chosen=null;remainingRerolls=config.rerollCount;renderMission();$('result').classList.add('hidden');$('clock').textContent=fmt(config.duration);$('clock').parentElement.classList.remove('urgent');$('feedback').textContent='미션을 뽑고 물건을 카메라에 보여줘!';robot('idle');setSpeech('다음 탐정 준비! 미션을 뽑아 보자!',true);updateButtons()}
@@ -476,11 +477,14 @@ async function detectOpenObjects(sourceCanvas=null,target=chosen,all=false){
  lastOpenInferenceMs=Math.round(performance.now()-begin);openPredictionCount++;
  // Model scores are relative ranking values, not calibrated probabilities.
  const normalized=(Array.isArray(result)?result:[]).filter(r=>r&&Number.isFinite(r.score)&&Number.isFinite(r.similarity)).sort((a,b)=>b.score-a.score);
- const top=normalized[0],runner=normalized[1];
- const confident=top&&top.label!=='__none__'&&top.similarity>=.18&&top.score>=.38&&top.score-(runner?.score||0)>=.08;
- return normalized.filter(r=>r.label!=='__none__').map(r=>({
-  key:r.label,label:r.label,score:r.score,
-  similarity:r.similarity,verified:confident&&r.label===top.label,bbox:null
+ const noneScore=normalized.find(r=>r.label==='__none__')?.score||0;
+ const realItems=normalized.filter(r=>r.label!=='__none__');
+ const topObj=realItems[0];
+ const confident=Boolean(topObj&&noneScore<.85&&topObj.similarity>=.14);
+ const top4Sum=realItems.slice(0,4).reduce((acc,r)=>acc+r.score,0)||1;
+ return realItems.slice(0,4).map(r=>({
+  key:r.label,label:r.label,score:r.score/top4Sum,rawScore:r.score,
+  similarity:r.similarity,verified:confident&&r.label===topObj.label,bbox:null
  }));
 }
 async function startCamera(){
@@ -522,11 +526,20 @@ function stopCamera(){
 function drawBoxes(preds){const cn=$('overlay'),v=$('video');if(!v.videoWidth)return;if(cn.width!==v.videoWidth)cn.width=v.videoWidth;if(cn.height!==v.videoHeight)cn.height=v.videoHeight;const c=cn.getContext('2d');c.clearRect(0,0,cn.width,cn.height);c.lineWidth=4;c.font=`bold ${Math.max(16,cn.width/45)}px system-ui`;for(const p of preds.filter(p=>p.score>.38)){let [x,y,w,h]=p.bbox;const isHit=(chosen?.kind==='coco'&&p.class===chosen.key)||(chosen?.kind==='open'&&p.class===chosen.name);c.strokeStyle=isHit?'#42ff96':'#5deeff';c.fillStyle=isHit?'#42ff96':'#5deeff';c.strokeRect(x,y,w,h);let label=`${p.class} ${Math.round(p.score*100)}%`;c.fillText(label,x+5,Math.max(28,y-8))}}
 const ALL_ITEMS=[...COCO,...OPEN];
 const displayName=key=>ALL_ITEMS.find(o=>o.key===key)?.name||classes.find(o=>o.id===key)?.name||key;
-function showCandidates(candidates,kind){
+function topFourObjects(results){
+ if(!Array.isArray(results)||!results.length)return {bgScore:0,items:[],active:false};
+ const bgScore=results.find(x=>x&&x.key==='__background__')?.score||0;
+ const raw=results.filter(x=>x&&x.key!=='__background__'&&Number.isFinite(x.score)&&x.score>0).slice(0,4);
+ const sum=raw.reduce((acc,x)=>acc+x.score,0);
+ const items=sum>0?raw.map(x=>({key:x.key,score:x.score/sum,rawScore:x.score})):[];
+ const active=Boolean(items.length&&items[0].rawScore>=0.028&&bgScore<0.88);
+ return {bgScore,items,active};
+}
+function showCandidates(candidates,kind,emptyMsg='AI 분석 대기 중'){
  const el=$('candidateList');if(!el)return;
- const valid=(candidates||[]).filter(c=>Number.isFinite(c.score)&&c.score>=0).slice(0,5);
+ const valid=(candidates||[]).filter(c=>c&&c.key!=='__background__'&&Number.isFinite(c.score)&&c.score>=0).slice(0,4);
  el.replaceChildren();
- if(!valid.length){el.textContent='AI 분석 대기 중';return;}
+ if(!valid.length){el.textContent=emptyMsg;return;}
  for(const c of valid){
   const line=document.createElement('div');line.className='candidate-row';
   const name=document.createElement('span');name.textContent=displayName(c.key);
@@ -536,13 +549,72 @@ function showCandidates(candidates,kind){
   if(c.key===chosen?.key)line.classList.add('candidate-target');
   line.append(name,track,pct);el.append(line);
  }
- $('candidateHint').textContent=kind==='coco'?'COCO 탐지 신뢰도 · 실제 정답 확률과 다를 수 있어요':'AI 상대 비교 점수 · 실제 정답 확률이 아니에요';
+ $('candidateHint').textContent=kind==='coco'?'COCO 탐지 신뢰도 · 상위 4개 후보':'상위 4개 후보 간 상대 비율(%) · 2초간 1순위 우세 시 정답!';
 }
-function localAccept(results,key,manifest=localModelManifest){
- const p=results[0],runner=results[1];
- return Boolean(p&&p.key===key&&key!=='__background__'&&p.score>=(manifest?.min_score??.68)&&p.score-(runner?.score??0)>=(manifest?.min_margin??.15));
+function localAccept(results,key){
+ const {items,active}=topFourObjects(results);
+ return Boolean(active&&items[0]?.key===key);
 }
-function readTarget(){if(!chosen||phase!=='playing'||performance.now()-lastInferenceAt>PREDICTION_STALE_MS)return false;let now=performance.now(),ok=false,confidence=0,label='';if(localReady&&localLabels.has(chosen.key)){const p=lastLocal[0],runner=lastLocal[1];if(p&&p.key===chosen.key&&p.key!=='__background__'){ok=localAccept(lastLocal,chosen.key);confidence=p.score;label=chosen.name}}else if(chosen.kind==='coco'&&config.mode!=='custom'){const m=lastPred.filter(p=>p.class===chosen.key).sort((a,b)=>b.score-a.score)[0];if(m){ok=m.score>=.58;confidence=m.score;label=m.class}}if(chosen.kind==='custom'&&config.mode!=='general'){const p=lastCustom[0];if(p&&p.classIndex===chosen.id&&(knn?.getClassExampleCount()?.[chosen.id]||0)>=MIN_SAMPLES&&(knn?.getClassExampleCount()?.['__background__']||0)>=MIN_SAMPLES){const rival=lastCustom[1]?.confidence||0;ok=p.confidence>=.78 && p.confidence-rival>=.20;confidence=p.confidence;label=chosen.name}}if(chosen.kind==='open'&&config.clipMode==='on'){const p=lastClip[0];if(p&&p.key===chosen.key&&p.verified){ok=true;confidence=p.score;label=chosen.name}}if(ok){if(holdKey!==chosen.key||(lastPositiveAt&&now-lastPositiveAt>((localReady||chosen.kind==='open')?OPEN_CONFIRM_MAX_GAP_MS:PREDICTION_STALE_MS))){holdKey=chosen.key;holdStart=now;confirmedFrames=0}lastPositiveAt=now;confirmedFrames++;const elapsed=now-holdStart;$('progressFill').style.width=Math.min(100,100*elapsed/(config.hold*1000))+'%';$('feedback').textContent=`${chosen.name} 판별 중… ${confirmedFrames}회 확인`;if(elapsed>=config.hold*1000&&confirmedFrames>=2)finish(true)}else{holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';$('feedback').textContent=`찾을 물건: ${chosen.name} · ${chosen.kind==='open'?'화면 중앙에 크게 비춰줘!':'카메라에 보여줘!'}`}return ok}
+function readTarget(){
+ if(!chosen||phase!=='playing'||performance.now()-lastInferenceAt>PREDICTION_STALE_MS)return false;
+ const now=performance.now(),holdMs=Math.max(400,config.hold*1000);
+ let candidates=[];
+ if(localReady&&localLabels.has(chosen.key)){
+  const {items,active}=topFourObjects(lastLocal);
+  if(active)candidates=items;
+ }else if(chosen.kind==='coco'&&config.mode!=='custom'){
+  const byClass=new Map();
+  for(const p of lastPred){if(p&&Number.isFinite(p.score)&&p.score>=.25&&(byClass.get(p.class)||0)<p.score)byClass.set(p.class,p.score)}
+  const raw=[...byClass.entries()].map(([key,score])=>({key,score})).sort((a,b)=>b.score-a.score).slice(0,4);
+  const sum=raw.reduce((acc,x)=>acc+x.score,0)||1;
+  if(raw.length)candidates=raw.map(x=>({key:x.key,score:x.score/sum}));
+ }else if(chosen.kind==='custom'&&config.mode!=='general'){
+  if((knn?.getClassExampleCount()?.[chosen.id]||0)>=MIN_SAMPLES&&(knn?.getClassExampleCount()?.['__background__']||0)>=MIN_SAMPLES){
+   const raw=lastCustom.filter(p=>p&&p.classIndex!=='__background__'&&Number.isFinite(p.confidence)&&p.confidence>=.25).slice(0,4);
+   const sum=raw.reduce((acc,x)=>acc+x.confidence,0)||1;
+   if(raw.length)candidates=raw.map(x=>({key:x.classIndex,score:x.confidence/sum}));
+  }
+ }else if(chosen.kind==='open'&&config.clipMode==='on'){
+  const raw=lastClip.filter(p=>p&&p.key!=='__none__'&&Number.isFinite(p.score)&&p.score>0&&(p.similarity??.2)>=.14).slice(0,4);
+  const sum=raw.reduce((acc,x)=>acc+x.score,0)||1;
+  if(raw.length)candidates=raw.map(x=>({key:x.key,score:x.score/sum}));
+ }
+ recentVotes.push({at:now,items:candidates});
+ recentVotes=recentVotes.filter(v=>now-v.at<=holdMs+600);
+ const frameHasTarget=candidates.some(c=>c.key===chosen.key);
+ const frameTopIsTarget=candidates[0]?.key===chosen.key;
+ if(!holdStart||holdKey!==chosen.key||(lastPositiveAt&&now-lastPositiveAt>OPEN_CONFIRM_MAX_GAP_MS)){
+  if(frameTopIsTarget){
+   holdKey=chosen.key;holdStart=now;confirmedFrames=1;lastPositiveAt=now;playSfx('recognize',.35);
+  }else{
+   holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';
+   const curTop=candidates[0]?`현재 1순위: ${displayName(candidates[0].key)}`:'화면 중앙에 물건을 크게 보여줘!';
+   $('feedback').textContent=`찾을 물건: ${chosen.name} · ${curTop}`;
+   return false;
+  }
+ }else{
+  if(frameHasTarget)lastPositiveAt=now;
+  if(frameTopIsTarget)confirmedFrames++;
+ }
+ const windowFrames=recentVotes.filter(v=>v.at>=holdStart-50);
+ const scoreTotals=new Map();
+ for(const f of windowFrames){for(const c of f.items)scoreTotals.set(c.key,(scoreTotals.get(c.key)||0)+c.score)}
+ const ranked=[...scoreTotals.entries()].sort((a,b)=>b[1]-a[1]);
+ const windowWinner=ranked[0]?.[0]||'';
+ const recentEmpty=windowFrames.slice(-3).length>=3&&windowFrames.slice(-3).every(f=>!f.items.some(c=>c.key===chosen.key));
+ if(windowWinner===chosen.key&&!recentEmpty){
+  const elapsed=now-holdStart;
+  $('progressFill').style.width=Math.min(100,100*elapsed/holdMs)+'%';
+  const totalSum=[...scoreTotals.values()].reduce((a,b)=>a+b,0)||1;
+  const winPct=Math.round((scoreTotals.get(chosen.key)||0)/totalSum*100);
+  $('feedback').textContent=`${chosen.name} 1순위 확인 중 (${winPct}%) · ${(Math.min(holdMs,elapsed)/1000).toFixed(1)}/${(holdMs/1000).toFixed(1)}초`;
+  if(elapsed>=holdMs&&windowFrames.length>=2&&confirmedFrames>=2)finish(true);
+  return true;
+ }
+ holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';
+ $('feedback').textContent=`찾을 물건: ${chosen.name} · ${windowWinner?`현재 1순위: ${displayName(windowWinner)}`:'화면 중앙에 크게 보여줘!'}`;
+ return false;
+}
 async function doPredict(){
  const predictionId=++latestPredictionId;
  if(!camReady||!$('video').videoWidth||$('video').readyState<2)throw Error('카메라에서 영상 프레임을 받지 못했습니다');
@@ -553,23 +625,23 @@ async function doPredict(){
  const useCustom=!useLocal&&config.mode!=='general'&&(testing||target?.kind==='custom');
  const useClip=!useLocal&&config.mode!=='custom'&&config.clipMode==='on'&&clip&&(testing||target?.kind==='open');
  let msgs=[],preds=[],custom=[],clips=[],locals=[];
- if(useLocal){locals=await detectLocal($('video'));msgs.push(...locals.slice(0,3).filter(x=>x.key!=='__background__').map(x=>`${displayName(x.key)}: 상대점수 ${(x.score*100).toFixed(1)}%`))}
- if(useCoco){try{const m=await loadCoco();preds=await m.detect($('video'),12,.28);msgs.push(...preds.slice(0,5).map(p=>`${p.class}: ${Math.round(p.score*100)}%`))}catch(e){modelError('기본 AI',e);if(target?.kind==='coco')throw e}}
- if(useCustom){try{await loadCustom();if(knn.getNumClasses()>=2){const emb=tf.tidy(()=>mobile.infer($('video'),true));try{const pred=await knn.predictClass(emb,3);custom=Object.entries(pred.confidences).map(([classIndex,confidence])=>({classIndex,confidence})).sort((a,b)=>b.confidence-a.confidence);msgs.push(...custom.slice(0,2).map(p=>`${classes.find(c=>c.id===p.classIndex)?.name||p.classIndex}: ${Math.round(p.confidence*100)}%`))}finally{emb.dispose()}}}catch(e){modelError('학습 AI',e);if(target?.kind==='custom')throw e}}
+ if(useLocal){locals=await detectLocal($('video'));const {items,active}=topFourObjects(locals);if(active)msgs.push(...items.map(x=>`${displayName(x.key)} (${(x.score*100).toFixed(1)}%)`))}
+ if(useCoco){try{const m=await loadCoco();preds=await m.detect($('video'),12,.25);msgs.push(...preds.slice(0,4).map(p=>`${displayName(p.class)} (${Math.round(p.score*100)}%)`))}catch(e){modelError('기본 AI',e);if(target?.kind==='coco')throw e}}
+ if(useCustom){try{await loadCustom();if(knn.getNumClasses()>=2){const emb=tf.tidy(()=>mobile.infer($('video'),true));try{const pred=await knn.predictClass(emb,4);custom=Object.entries(pred.confidences).map(([classIndex,confidence])=>({classIndex,confidence})).sort((a,b)=>b.confidence-a.confidence);msgs.push(...custom.filter(p=>p.classIndex!=='__background__').slice(0,4).map(p=>`${classes.find(c=>c.id===p.classIndex)?.name||p.classIndex} (${Math.round(p.confidence*100)}%)`))}finally{emb.dispose()}}}catch(e){modelError('학습 AI',e);if(target?.kind==='custom')throw e}}
  if(useClip){try{
    clips=await detectOpenObjects();
-   msgs.push(...clips.slice(0,3).map(p=>`${openLabelToObject(p.label)?.name||p.label}: 상대점수 ${Math.round(p.score*100)}%${p.verified?' ✓':''}`));
+   msgs.push(...clips.slice(0,4).map(p=>`${openLabelToObject(p.label)?.name||p.label} (${(p.score*100).toFixed(1)}%)`));
   }catch(e){modelError('확장 탐지',e);if(target?.kind==='open')throw e}}
  // Never attribute a stale inference to a different stream or a different mission.
  if(predictionId!==latestPredictionId||!camReady||cameraSession!==activeSession||stream!==activeStream||(target&&(chosen!==target||phase!=='playing'))||!['playing','selection','idle'].includes(phase))return;
  lastPred=preds;lastCustom=custom;lastClip=clips;lastLocal=locals;
  drawBoxes(target?.kind==='open'||useLocal?[]:preds);
- lastInferenceAt=performance.now();$('detected').textContent=msgs.length?msgs[0]:'인식 물품 없음';
+ lastInferenceAt=performance.now();$('detected').textContent=msgs.length?`1순위: ${msgs[0]}`:'물건을 비춰 주세요';
  const mode=target?.kind||chosen?.kind;
- if(useLocal)showCandidates(locals,'relative');
+ if(useLocal){const {items,active}=topFourObjects(locals);showCandidates(active?items:[],'relative','카메라 중앙에 물건을 비춰 주세요');}
  else if(mode==='open'&&clips.length)showCandidates(clips.map(x=>({key:x.key,score:x.score})),'relative');
- else if(mode==='custom'&&custom.length)showCandidates(custom.map(x=>({key:x.classIndex,score:x.confidence})),'relative');
- else if(preds.length)showCandidates(preds.map(x=>({key:x.class,score:x.score})).sort((a,b)=>b.score-a.score),'coco');
+ else if(mode==='custom'&&custom.length){const raw=custom.filter(x=>x.classIndex!=='__background__').slice(0,4),sum=raw.reduce((a,x)=>a+x.confidence,0)||1;showCandidates(raw.map(x=>({key:x.classIndex,score:x.confidence/sum})),'relative');}
+ else if(preds.length)showCandidates(preds.map(x=>({key:x.class,score:x.score})).sort((a,b)=>b.score-a.score).slice(0,4),'coco');
  else showCandidates([],'relative');
  if(phase==='playing')readTarget();
 }
@@ -691,7 +763,7 @@ function openDb(){return new Promise((resolve,reject)=>{if(!('indexedDB' in wind
 async function idbGet(key){const db=await openDb();return new Promise((res,rej)=>{const tx=db.transaction('data','readonly');const r=tx.objectStore('data').get(key);r.onsuccess=()=>res(r.result||null);r.onerror=()=>rej(r.error);tx.oncomplete=()=>db.close()})}
 async function idbSet(key,value){const db=await openDb();return new Promise((res,rej)=>{const tx=db.transaction('data','readwrite');tx.objectStore('data').put(value,key);tx.oncomplete=()=>{db.close();res()};tx.onerror=()=>rej(tx.error)})}
 function updateFields(){for(let id of ['mode','clipMode','openModel','duration','hold','rerollCount'])$(id).value=config[id];$('tts').checked=config.tts;$('autoReturn').checked=config.autoReturn}
-function commitFields(){if(phase==='playing'||phase==='preparing'){pauseForInferenceError('설정이 변경되어 미션을 중단했어요. 다시 시작해 주세요.')}invalidatePredictions();const formerModel=config.openModel;for(let id of ['mode','clipMode','openModel'])config[id]=$(id).value;if(config.openModel!==formerModel||config.mode==='custom'||config.clipMode!=='on'){stopOpenWorker();openFailure=null;}config.duration=Math.min(180,Math.max(15,+$('duration').value||60));config.hold=Math.min(3,Math.max(.2,+$('hold').value||.65));config.rerollCount=Math.min(3,Math.max(0,+$('rerollCount').value||0));config.tts=$('tts').checked;config.autoReturn=$('autoReturn').checked;saveConfig();remainingRerolls=config.rerollCount;$('saved').textContent='설정 저장 완료';$('clock').textContent=fmt(config.duration);// Settings affecting the detector trigger a single new preload; no per-object downloads.
+function commitFields(){if(phase==='playing'||phase==='preparing'){pauseForInferenceError('설정이 변경되어 미션을 중단했어요. 다시 시작해 주세요.')}invalidatePredictions();const formerModel=config.openModel;for(let id of ['mode','clipMode','openModel'])config[id]=$(id).value;if(config.openModel!==formerModel||config.mode==='custom'||config.clipMode!=='on'){stopOpenWorker();openFailure=null;}config.duration=Math.min(180,Math.max(15,+$('duration').value||60));config.hold=Math.min(3,Math.max(.2,+$('hold').value||2.0));config.rerollCount=Math.min(3,Math.max(0,+$('rerollCount').value||0));config.tts=$('tts').checked;config.autoReturn=$('autoReturn').checked;saveConfig();remainingRerolls=config.rerollCount;$('saved').textContent='설정 저장 완료';$('clock').textContent=fmt(config.duration);// Settings affecting the detector trigger a single new preload; no per-object downloads.
  if(!localReady)warmupAI();updateButtons()}
 function diagnosticReport(){
  const v=$('video'),track=stream?.getVideoTracks()?.[0];
@@ -758,7 +830,7 @@ async function verifyRealCameraAndModel(){
    if(!camReady||!stream?.getVideoTracks()?.some(t=>t.readyState==='live'))throw Error('검사 도중 카메라 연결이 끊어졌습니다');
    await sleep(300);
    const begin=performance.now();
-   const predictions=useLocal?(await detectLocal(video)).map(p=>({class:displayName(p.key),score:p.score})):await m.detect(video,12,.25);
+   const predictions=useLocal?topFourObjects(await detectLocal(video)).items.map(p=>({class:displayName(p.key),score:p.score})):await m.detect(video,12,.25);
    results.push({ms:Math.round(performance.now()-begin),items:predictions.slice(0,5).map(p=>`${p.class} ${(p.score*100).toFixed(0)}%`)});
   }
   for(let i=0;i<results.length;i++)write(`${i+1}차 ${results[i].ms}ms: ${results[i].items.join(', ')||'감지된 사물 없음'}`);
@@ -786,7 +858,7 @@ $('photoTestBtn').onclick=async()=>{
   const c=document.createElement('canvas');c.width=Math.round(bitmap.width*scale);c.height=Math.round(bitmap.height*scale);
   c.getContext('2d').drawImage(bitmap,0,0,c.width,c.height);bitmap.close();
   const t=performance.now();let found=[];
-  if(localReady&&localLabels.has(item.key)){const results=await detectLocal(c);const accepted=localAccept(results,item.key);found=results.map(o=>({key:o.key,label:o.key,score:o.score,verified:o.key===item.key&&accepted}));}
+  if(localReady&&localLabels.has(item.key)){const results=await detectLocal(c);const {items}=topFourObjects(results);const accepted=localAccept(results,item.key);found=items.map(o=>({key:o.key,label:o.key,score:o.score,verified:o.key===item.key&&accepted}));}
   else if(item.kind==='open')found=await detectOpenObjects(c,item,false);
   else{
    const m=await loadCoco();
@@ -794,7 +866,7 @@ $('photoTestBtn').onclick=async()=>{
   }
   const ms=Math.round(performance.now()-t),hit=found.find(r=>r.key===item.key);
   const others=found.filter(r=>r.key!==item.key).slice(0,4);
-  const status=hit?(((localReady&&localLabels.has(item.key))||item.kind==='open'?hit.verified:hit.score>=.58)?'정답 후보 판별':'목표 순위 낮음 (재촬영 필요)'):'목표 물품 판별 안 됨';
+  const status=hit?(((localReady&&localLabels.has(item.key))||item.kind==='open'?hit.verified:hit.score>=.25)?'✅ 1순위 정답 판별':'목표 순위 낮음 (1순위 아님)'):'상위 4개 후보 밖 (재촬영 필요)';
   $('photoTestResult').textContent=`${status}\n목표: ${item.name}\n처리 시간: ${ms}ms\n목표 점수: ${hit?(hit.score*100).toFixed(1)+'%':'없음'}\n다른 감지: ${others.map(r=>(openLabelToObject(r.label)?.name||r.label)+' '+(r.score*100).toFixed(0)+'%').join(', ')||'없음'}\n※ 확률은 정확도 보증이 아닙니다. 같은 장소에서 다른 물건 사진도 비교하세요.`;
  }catch(e){$('photoTestResult').textContent='실제 모델 검사 실패: '+String(e?.message||e)}
  finally{aiBusy=false;$('photoTestBtn').disabled=false}
@@ -804,7 +876,7 @@ $('copyDiagBtn').onclick=async()=>{const report=diagnosticReport();try{await nav
 $('startBtn').onclick=()=>{unlockSound();return startSelection()};$('rerollBtn').onclick=()=>{unlockSound();if(phase==='selection'&&remainingRerolls>0&&pool().length>1){remainingRerolls--;const before=chosen.key;spin(before)}};$('confirmBtn').onclick=()=>{unlockSound();playSfx('tap',.65);return confirm()};$('resetBtn').onclick=resetGame;$('resultAgain').onclick=()=>{playSfx('tap');resetGame()};
 $('camBtn').onclick=()=>{playSfx('camera',.55);return camReady?stopCamera():startCamera()};$('trainCamBtn').onclick=()=>camReady?stopCamera():startCamera();$('settingsBtn').onclick=()=>{updateFields();renderObjects();renderTraining();$('settings').showModal()};$('closeSettings').onclick=()=>$('settings').close();$('saveBtn').onclick=()=>{commitFields();$('settings').close()};document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));$('allOff').onclick=()=>{config.enabled=[];saveConfig();if(!localReady&&!LOCAL_ONLY){stopOpenWorker();openFailure=null;showOpenStatus('확장 AI 사용 안 함','off')}renderObjects()};$('allOn').onclick=()=>{config.enabled=[...RECOMMENDED];saveConfig();renderObjects();if(!localReady)warmupAI()};$('soundBtn').onclick=()=>{unlockSound();const newState=!(config.tts||config.sfx);config.tts=newState;config.sfx=newState;saveConfig();refreshSoundUI();if(!config.tts&&'speechSynthesis'in window)speechSynthesis.cancel();if(newState)playSfx('tap')};$('fullBtn').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen?.().catch(()=>{})};
 $('addClass').onclick=()=>{const name=$('trainName').value.trim();if(!name)return alert('물건 이름을 입력해 주세요');if(classes.some(c=>c.name===name))return alert('같은 이름이 이미 있어요');const id='custom_'+Date.now()+'_'+Math.random().toString(36).slice(2,5);classes.push({id,key:id,name,desc:$('trainDesc').value.trim()||`찾아야 할 물건: ${name}`,emoji:'📦',count:0,enabled:true});persistClasses();$('trainName').value='';$('trainDesc').value='';renderTraining()};
-$('testBtn').onclick=async()=>{if(aiBusy)return;if(phase==='playing'||phase==='preparing'||inferenceJob){$('testResult').textContent='미션 또는 다른 AI 분석이 끝난 후 다시 시험해 주세요.';return}if(!camReady){$('testResult').textContent='카메라를 먼저 켜 주세요.';return}try{aiBusy=true;$('testResult').textContent='경량 AI 모델을 준비하는 중…';if(!localReady){if(config.mode!=='custom')await loadCoco();if(config.mode!=='general')await loadCustom();if(config.clipMode==='on'&&config.mode!=='custom')await loadClip();}await doPredict();let lines=[localReady?'전용 학습 AI:':'기존 AI:'];lines.push(...lastLocal.slice(0,6).map(p=>`• ${displayName(p.key)}: 상대점수 ${(p.score*100).toFixed(1)}%`));lines.push(...lastPred.slice(0,8).map(p=>`• ${p.class}: ${(p.score*100).toFixed(1)}%`));lines.push('직접 학습 AI:');lines.push(...lastCustom.slice(0,5).map(p=>`• ${classes.find(c=>c.id===p.classIndex)?.name||p.classIndex}: ${(p.confidence*100).toFixed(1)}%`));lines.push('확장 객체 탐지:');lines.push(...lastClip.slice(0,5).map(p=>`• ${p.label}: ${(p.score*100).toFixed(1)}%`));$('testResult').textContent=lines.join('\n')}catch(e){$('testResult').textContent=e.message}finally{aiBusy=false}};
+$('testBtn').onclick=async()=>{if(aiBusy)return;if(phase==='playing'||phase==='preparing'||inferenceJob){$('testResult').textContent='미션 또는 다른 AI 분석이 끝난 후 다시 시험해 주세요.';return}if(!camReady){$('testResult').textContent='카메라를 먼저 켜 주세요.';return}try{aiBusy=true;$('testResult').textContent='경량 AI 모델을 준비하는 중…';if(!localReady){if(config.mode!=='custom')await loadCoco();if(config.mode!=='general')await loadCustom();if(config.clipMode==='on'&&config.mode!=='custom')await loadClip();}await doPredict();let lines=[localReady?'전용 학습 AI:':'기존 AI:'];lines.push(...topFourObjects(lastLocal).items.map(p=>`• ${displayName(p.key)}: 상대비율 ${(p.score*100).toFixed(1)}%`));lines.push(...lastPred.slice(0,8).map(p=>`• ${p.class}: ${(p.score*100).toFixed(1)}%`));lines.push('직접 학습 AI:');lines.push(...lastCustom.slice(0,5).map(p=>`• ${classes.find(c=>c.id===p.classIndex)?.name||p.classIndex}: ${(p.confidence*100).toFixed(1)}%`));lines.push('확장 객체 탐지:');lines.push(...lastClip.slice(0,5).map(p=>`• ${p.label}: ${(p.score*100).toFixed(1)}%`));$('testResult').textContent=lines.join('\n')}catch(e){$('testResult').textContent=e.message}finally{aiBusy=false}};
 $('exportData').onclick=async()=>{try{const data={app:'ai-object-detective',version:1,classes,training:await idbGet('training')};const blob=new Blob([JSON.stringify(data)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='AI_사물탐정_학습백업.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)}catch(e){alert(e.message)}};
 $('importData').onchange=async e=>{let f=e.target.files?.[0];if(!f)return;try{const data=JSON.parse(await f.text());if(data.app!=='ai-object-detective'||!Array.isArray(data.classes))throw Error('올바른 학습 백업 파일이 아닙니다');if(!window.confirm('기존 학습 데이터를 새 백업으로 대체할까요?'))return;if(!data.training||typeof data.training!=='object'||!data.training.dataset||typeof data.training.dataset!=='object')throw Error('학습 데이터가 없는 백업입니다');
  const importedClasses=data.classes.filter(c=>c&&typeof c.id==='string'&&c.id.startsWith('custom_')&&typeof c.name==='string'&&c.name.length<=40&&typeof c.desc==='string'&&c.desc.length<=200);
