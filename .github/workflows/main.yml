@@ -1,3 +1,35 @@
+name: Event 6 objects - reuse validated model or train
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'js/**'
+      - 'index.html'
+      - 'style.css'
+      - 'assets/**'
+      - 'training/**'
+      - '.github/workflows/main.yml'
+  workflow_dispatch:
+    inputs:
+      retrain:
+        description: '행사 6종 새 이미지 수집 및 재학습 (해제 시 검증된 6종 모델 재사용)'
+        required: false
+        default: false
+        type: boolean
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: actions/setup-node@v4
