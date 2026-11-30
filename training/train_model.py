@@ -24,7 +24,7 @@ def transform(augment=False):
   im=ImageOps.pad(im,(SIZE,SIZE),method=Image.Resampling.BILINEAR,color=(128,128,128),centering=(.5,.5))
   return im
  ops=[T.Lambda(base)]
- if augment:ops+=[T.RandomHorizontalFlip(),T.RandomAffine(degrees=9,translate=(.04,.04)),T.ColorJitter(brightness=.18,contrast=.22,saturation=.16)]
+ if augment:ops+=[T.RandomHorizontalFlip(),T.RandomAffine(degrees=20,translate=(.04,.04),scale=(.90,1.0),fill=(128,128,128)),T.ColorJitter(brightness=.18,contrast=.22,saturation=.16)]
  ops+=[T.ToTensor(),T.Normalize(mean=[.485,.456,.406],std=[.229,.224,.225])]
  return T.Compose(ops)
 
@@ -100,6 +100,42 @@ def evaluate(feats,ys,fc):
  accuracy=round(correct.float().mean().item(),3)
  return accuracy,recalls
 
+def fine_tune(model,samples,epochs=12,batch=24):
+ # Adapt only late features; keep early features and batch-normalization statistics stable.
+ # Every sample here is from the training set, never the independent holdout.
+ for p in model.features[-4:].parameters():p.requires_grad=True
+ for p in model.classifier.parameters():p.requires_grad=True
+ optimizer=torch.optim.AdamW([
+  {'params':model.features[-4:].parameters(),'lr':.00012},
+  {'params':model.classifier.parameters(),'lr':.00045}],weight_decay=.005)
+ schedule=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=epochs)
+ lossfn=nn.CrossEntropyLoss(label_smoothing=.04)
+ pre=transform(True)
+ for epoch in range(epochs):
+  model.eval()  # frozen BN running statistics; gradients still flow through trainable layers
+  model.classifier.train()
+  total=0.0
+  for ids in torch.randperm(len(samples)).split(batch):
+   ims=[];ys=[]
+   for idx in ids.tolist():
+    path,y=samples[idx]
+    with Image.open(path) as im:ims.append(pre(im))
+    ys.append(y)
+   x=torch.stack(ims);y=torch.tensor(ys)
+   optimizer.zero_grad(set_to_none=True)
+   loss=lossfn(model(x),y)
+   loss.backward()
+   torch.nn.utils.clip_grad_norm_((p for p in model.parameters() if p.requires_grad),2.0)
+   optimizer.step();total+=loss.item()*len(ys)
+  schedule.step()
+  print(f'Fine-tune {epoch+1}/{epochs}: train loss {total/len(samples):.4f}',flush=True)
+ model.eval()
+
+@torch.inference_mode()
+def confusion(feats,ys,fc):
+ pred=fc(feats).argmax(1)
+ return {label:{other:int(((ys==i)&(pred==j)).sum()) for j,other in enumerate(LABELS)} for i,label in enumerate(LABELS)}
+
 def main():
  parser=argparse.ArgumentParser();parser.add_argument('--catalog',type=Path,default=HERE/'catalog_event_6.json');parser.add_argument('--data',type=Path,default=HERE/'data');parser.add_argument('--output',type=Path,default=HERE.parent/'models');parser.add_argument('--minimum',type=int,default=20);parser.add_argument('--holdout',type=Path,default=HERE/'holdout');parser.add_argument('--minimum-holdout',type=int,default=10);parser.add_argument('--epoch',type=int,default=55);parser.add_argument('--smoke-test',action='store_true');a=parser.parse_args()
  global LABELS
@@ -117,12 +153,11 @@ def main():
  for p in model.parameters():p.requires_grad=False
  model.classifier[-1]=nn.Linear(model.classifier[-1].in_features,len(LABELS))
  model.eval()
- trainx=[];trainy=[];testx=[];testy=[]
+ trainx=[];trainy=[]
  for aug in range(3):
   features=get_features(model,[x[0] for x in samples],aug)
   trainx.append(features);trainy.append(torch.tensor([y for _,y in samples]))
- for features in [get_features(model,[x[0] for x in held])]:testx.append(features);testy.append(torch.tensor([y for _,y in held]))
- trainx=torch.cat(trainx).clone();trainy=torch.cat(trainy);testx=torch.cat(testx).clone();testy=torch.cat(testy)
+ trainx=torch.cat(trainx).clone();trainy=torch.cat(trainy)
  classifier=model.classifier[-1];classifier.train()
  optimizer=torch.optim.AdamW(classifier.parameters(),lr=.004,weight_decay=.015)
  lossfn=nn.CrossEntropyLoss(label_smoothing=.07)
@@ -130,8 +165,11 @@ def main():
   perm=torch.randperm(len(trainx))
   for indices in perm.split(64):
    optimizer.zero_grad();loss=lossfn(classifier(trainx[indices]),trainy[indices]);loss.backward();optimizer.step()
+ # No holdout-based checkpoint selection: fixed training schedule, one final independent check.
+ fine_tune(model,samples,epochs=1 if a.smoke_test else 12)
+ testx=get_features(model,[x[0] for x in held]);testy=torch.tensor([y for _,y in held])
  classifier.eval();acc,recall=evaluate(testx,testy,classifier)
- report={'kind':'mobilenet_v3_small_head','trained_on':'smoke test only' if a.smoke_test else 'automatically collected and screened photos','train_images':len(samples),
+ report={'kind':'mobilenet_v3_small_finetuned','fine_tune_epochs':1 if a.smoke_test else 12,'confusion_matrix':confusion(testx,testy,classifier),'trained_on':'smoke test only' if a.smoke_test else 'automatically collected and screened photos','train_images':len(samples),
    'validation_images':len(held),'min_score':MIN_SCORE,'min_margin':MIN_MARGIN,'holdout_accuracy':acc,'per_class_recall':recall,'class_order':LABELS,'profile':'event6-v1','train_per_class':{k:sum(y==i for _,y in samples) for i,k in enumerate(LABELS)},'holdout_per_class':{k:sum(y==i for _,y in held) for i,k in enumerate(LABELS)}}
  # Critical: reject models that would be unreliable at a school fair.
  a.output.mkdir(parents=True,exist_ok=True)
