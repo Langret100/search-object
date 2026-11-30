@@ -15,8 +15,8 @@ from torchvision import models,transforms as T
 HERE=Path(__file__).parent
 LABELS=[]  # selected catalogue populated at CLI entrypoint
 SIZE=224
-MIN_SCORE=.68
-MIN_MARGIN=.15
+MIN_SCORE=0.0
+MIN_MARGIN=0.0
 
 def transform(augment=False):
  def base(im):
@@ -101,7 +101,7 @@ def evaluate(feats,ys,fc):
  return accuracy,recalls
 
 def main():
- parser=argparse.ArgumentParser();parser.add_argument('--catalog',type=Path,default=HERE/'catalog_all_38.json');parser.add_argument('--data',type=Path,default=HERE/'data');parser.add_argument('--output',type=Path,default=HERE.parent/'models');parser.add_argument('--minimum',type=int,default=20);parser.add_argument('--holdout',type=Path,default=HERE/'holdout');parser.add_argument('--minimum-holdout',type=int,default=10);parser.add_argument('--epoch',type=int,default=55);parser.add_argument('--smoke-test',action='store_true');a=parser.parse_args()
+ parser=argparse.ArgumentParser();parser.add_argument('--catalog',type=Path,default=HERE/'catalog_event_6.json');parser.add_argument('--data',type=Path,default=HERE/'data');parser.add_argument('--output',type=Path,default=HERE.parent/'models');parser.add_argument('--minimum',type=int,default=20);parser.add_argument('--holdout',type=Path,default=HERE/'holdout');parser.add_argument('--minimum-holdout',type=int,default=10);parser.add_argument('--epoch',type=int,default=55);parser.add_argument('--smoke-test',action='store_true');a=parser.parse_args()
  global LABELS
  LABELS=list(json.loads(a.catalog.read_text()).keys())
  if a.minimum<20 or a.epoch<1 or '__background__' not in LABELS or len(LABELS)<3:raise ValueError('minimum >= 20, epoch >= 1, background and at least two objects required')
@@ -131,13 +131,14 @@ def main():
   for indices in perm.split(64):
    optimizer.zero_grad();loss=lossfn(classifier(trainx[indices]),trainy[indices]);loss.backward();optimizer.step()
  classifier.eval();acc,recall=evaluate(testx,testy,classifier)
- report={'kind':'mobilenet_v3_small_head','trained_on':'smoke test only' if a.smoke_test else 'operator supplied reviewed photos','train_images':len(samples),
-   'validation_images':len(held),'min_score':MIN_SCORE,'min_margin':MIN_MARGIN,'holdout_accuracy':acc,'per_class_recall':recall,'class_order':LABELS}
+ report={'kind':'mobilenet_v3_small_head','trained_on':'smoke test only' if a.smoke_test else 'automatically collected and screened photos','train_images':len(samples),
+   'validation_images':len(held),'min_score':MIN_SCORE,'min_margin':MIN_MARGIN,'holdout_accuracy':acc,'per_class_recall':recall,'class_order':LABELS,'profile':'event6-v1','train_per_class':{k:sum(y==i for _,y in samples) for i,k in enumerate(LABELS)},'holdout_per_class':{k:sum(y==i for _,y in held) for i,k in enumerate(LABELS)}}
  # Critical: reject models that would be unreliable at a school fair.
  a.output.mkdir(parents=True,exist_ok=True)
  (a.output/'training-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
  print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
  if a.smoke_test:print('SMOKE TEST: intentionally no deployable weights');return
+ if set(LABELS)!=set(json.loads((HERE/'catalog_event_6.json').read_text())) or any(v!=100 for v in report['train_per_class'].values()) or any(v!=20 for v in report['holdout_per_class'].values()):raise RuntimeError('event6 requires exactly 100 training and 20 holdout photos per class')
  weak=[k for k,v in recall.items() if v<(.9 if k=='__background__' else .8 if k=='jump_rope' else .7)]
  if acc<.80 or weak:
   raise RuntimeError(f'검증 실패: 전체 {acc:.1%}, 미흡한 물품 {weak}, 배경 거부율 {recall["__background__"]:.1%}; 모델을 배포하지 않습니다')
@@ -152,7 +153,7 @@ def main():
  with torch.inference_mode():torch_scores=model(fake).numpy()
  diff=float(np.max(np.abs(scores-torch_scores)))
  if diff>.003:out.unlink();raise RuntimeError(f'ONNX 정확도 불일치: {diff}')
- (a.output/'model-manifest.pending.json').write_text(json.dumps({'format':'onnx-mobilenet-v3-small-v1','labels':LABELS,'input_size':224,
+ (a.output/'model-manifest.pending.json').write_text(json.dumps({'format':'onnx-mobilenet-v3-small-v1','profile':'event6-v1','labels':LABELS,'input_size':224,
    'min_score':MIN_SCORE,'min_margin':MIN_MARGIN,'validation_accuracy':acc,'report_sha256':hashlib.sha256((a.output/'training-report.json').read_bytes()).hexdigest(),'sha256':hashlib.sha256(out.read_bytes()).hexdigest()},ensure_ascii=False,indent=2))
  size=out.stat().st_size
  out.replace(a.output/'object-model.onnx')

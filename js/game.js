@@ -1,7 +1,7 @@
 'use strict';
 /* AI 사물 탐정: GitHub Pages static application. No user camera uploads. */
 const $=id=>document.getElementById(id);
-const LOCAL_ONLY=window.DETECTIVE_LOCAL_ONLY===true;
+const LOCAL_ONLY=true; // Event edition: only its same-origin trained model may classify.
 // Private browsing / embedded previews may disallow localStorage access.
 const storage=(()=>{try{const s=window.localStorage;const k='__ai_detective_storage_test__';s.setItem(k,'1');s.removeItem(k);return s}catch(e){console.warn('Local storage unavailable; settings are temporary',e);const m=new Map();return {getItem:k=>m.get(k)||null,setItem:(k,v)=>m.set(k,String(v)),removeItem:k=>m.delete(k)}}})();
 const COCO=[
@@ -10,18 +10,18 @@ const COCO=[
 // Extra categories currently use full-frame MobileCLIP similarity comparison; replacement training pipeline is in /training.
 const OPEN=[
  ['pencil','연필','연필을 찾아서 보여줘!','✏️','a wooden pencil'],
- ['pen','볼펜','볼펜을 찾아서 보여줘!','🖊️','a ballpoint pen'],
+ ['pen','펜(볼펜·마카)','볼펜이나 마카를 찾아서 보여줘!','🖊️','a ballpoint pen'],
  ['eraser','지우개','지우개를 찾아서 보여줘!','🩹','a pencil eraser'],
  ['a4paper','A4용지','흰 종이를 찾아서 보여줘! (AI는 A4 규격까지 측정하지 못해.)','📄','a sheet of white paper'],
  ['box','박스','종이 상자를 찾아서 보여줘!','📦','a cardboard box'],
  ['jump_rope','줄넘기','줄넘기 줄을 찾아서 보여줘!','➰','a skipping rope'],
  ['basket','바구니','바구니를 찾아서 보여줘!','🧺','a plastic basket'],
  ['shuttlecock','배드민턴 공','셔틀콕을 찾아서 보여줘!','🏸','a badminton shuttlecock'],
- ['traffic_cone','라바콘','주황색 삼각형 안전콘을 찾아서 보여줘!','🔺','an orange traffic cone'],
+ ['traffic_cone','라바콘','강당에서 사용하는 뾰족한 원뿔형 라바콘을 찾아서 보여줘!','🔺','an orange traffic cone'],
 ].map(a=>({key:a[0],name:a[1],desc:a[2],emoji:a[3],prompt:a[4],group:'확장 탐지 (추가 학습 없음)',kind:'open'}));
 const CLIP=OPEN; // Preserve older selection paths while removing CLIP inference.
-const PREVIOUS_RECOMMENDED=['pencil','pen','eraser','a4paper','bottle','box','jump_rope','basket','sports ball','shuttlecock','traffic_cone'];
 const RECOMMENDED=['pen','a4paper','traffic_cone','cell phone','bottle','mouse'];
+const EVENT_ITEMS=RECOMMENDED.map(key=>[...COCO,...OPEN].find(o=>o.key===key));
 const RETRY_MESSAGE='아직 시간이 남았다면 물건을 바꾸거나 다시 찍어주세요.';
 const SUCCESS_MESSAGE='축하합니다! 도장을 받아가세요!';
 const SUCCESS_RETURN_MS=5000;
@@ -50,16 +50,16 @@ async function initializeLocalModel(){
   if(manifest.format!=='onnx-mobilenet-v3-small-v1'||!Array.isArray(manifest.labels)||manifest.labels.length<3)throw Error('전용 AI 모델 목록이 잘못되었습니다');
   if(new Set(manifest.labels).size!==manifest.labels.length||manifest.input_size!==224||!Number.isFinite(manifest.min_score)||manifest.min_score<0||manifest.min_score>1||!Number.isFinite(manifest.min_margin)||manifest.min_margin<0||manifest.min_margin>1)throw Error('전용 AI 판정 규격이 잘못되었습니다');
   if(!manifest.labels.includes('__background__'))throw Error('전용 AI에 배경 거부 클래스가 없습니다');
-  if(LOCAL_ONLY&&manifest.labels.length!==COCO.length+OPEN.length+1)throw Error('38종 전용 모델이 필요합니다');
+  if(LOCAL_ONLY&&(manifest.profile!=='event6-v1'||manifest.labels.length!==RECOMMENDED.length+1||!RECOMMENDED.every(k=>manifest.labels.includes(k))))throw Error('행사 전용 6종 학습 모델이 필요합니다');
   if(!manifest.labels.every(k=>k==='__background__'||[...COCO,...OPEN].some(o=>o.key===k)))throw Error('등록되지 않은 물품의 학습 데이터입니다');
-  const worker=new Worker('js/local-object-worker.js?v=1',{name:'AI 사물탐정 전용 모델'});
+  const worker=new Worker('js/local-object-worker.js?v=event6-v1',{name:'AI 사물탐정 전용 모델'});
   localWorker=worker;
   worker.onmessage=ev=>{const {id,type,result,message}=ev.data||{};const job=localJobs.get(id);if(!job)return;localJobs.delete(id);clearTimeout(job.timer);if(type==='error')job.reject(Error(message));else job.resolve(result)};
   worker.onerror=e=>{for(const job of localJobs.values()){clearTimeout(job.timer);job.reject(Error('로컬 모델 실행 실패: '+(e.message||'')))}localJobs.clear()};
   await localRequest('init',{manifest},90000);
   localModelManifest=manifest;localLabels=new Set(manifest.labels);localReady=true;
-  showOpenStatus(`전용 AI 준비 완료 · 물품 ${manifest.labels.length-1}종 · 모델 재사용`,'ready');
-  $('engineStatus').textContent='내장 학습 AI 준비 완료';
+  showOpenStatus(`전용 AI 준비 완료 · 물품 ${manifest.labels.length-1}종 · 내장 학습 모델`,'ready');
+  $('engineStatus').textContent='행사 6종 학습 AI 준비 완료';
   if(phase==='selection'&&chosen&&!localLabels.has(chosen.key)){chosen=null;phase='idle';renderMission();updateButtons()}
   return true;
  }catch(e){console.warn('전용 모델 사용 불가:',e);if(LOCAL_ONLY)showOpenStatus('전용 AI 준비 실패 · 파일 확인 필요','error');localReady=false;localWorker?.terminate();localWorker=null;for(const job of localJobs.values()){clearTimeout(job.timer);job.reject(e)}localJobs.clear();return false}
@@ -90,11 +90,10 @@ config.enabled=config.enabled.filter(x=>typeof x==='string');
 if(!['general','custom','hybrid'].includes(config.mode))config.mode='general';
 if(!['on','off'].includes(config.clipMode))config.clipMode='on';
 config.sfx=config.sfx!==false;config.sfxVolume=Math.min(1,Math.max(0,Number.isFinite(+config.sfxVolume)?+config.sfxVolume:.68));
-if(config.catalogVersion!==32){
- const oldDefault=config.enabled.length===PREVIOUS_RECOMMENDED.length&&PREVIOUS_RECOMMENDED.every(key=>config.enabled.includes(key));
- if(config.catalogVersion!==31||oldDefault){config.enabled=[...RECOMMENDED];config.clipMode='on';}
- config.catalogVersion=32;saveConfig();
+if(config.catalogVersion!==33){
+ config.enabled=[...RECOMMENDED];config.clipMode='on';config.mode='general';config.catalogVersion=33;saveConfig();
 }
+config.enabled=[...new Set(config.enabled.filter(k=>RECOMMENDED.includes(k)))];
 if(!Object.keys(OPEN_DETECTOR_MODELS).includes(config.openModel))config.openModel='mobileclip';
 config.duration=Number.isFinite(+config.duration)?Math.min(180,Math.max(15,+config.duration)):60;
 config.hold=Number.isFinite(+config.hold)?Math.min(3,Math.max(.2,+config.hold)):2.0;
@@ -175,7 +174,8 @@ function renderMission(){
 }
 
 function pool(){
-  if(localReady)return [...COCO,...OPEN].filter(o=>config.enabled.includes(o.key)&&localLabels.has(o.key));
+  if(localReady)return EVENT_ITEMS.filter(o=>config.enabled.includes(o.key)&&localLabels.has(o.key));
+  if(LOCAL_ONLY)return [];
   const regular=config.mode==='custom'?[]:COCO.filter(o=>config.enabled.includes(o.key));
   const extensions=config.mode==='custom'||config.clipMode!=='on'||openFailure?[]:OPEN.filter(o=>config.enabled.includes(o.key));
   const backgrounds=knn?.getClassExampleCount()?.['__background__']||0;
@@ -245,7 +245,7 @@ function spin(exclude){
 async function startSelection(){
   if(localPreload){$('feedback').textContent='AI 준비 확인 중…';await localPreload;}
   if(phase!=='idle')return;
-  if(LOCAL_ONLY&&!localReady){$('feedback').textContent='전용 AI 파일이 누락되었거나 손상되었어요. 관리자에게 알려 주세요.';return;}
+  if(LOCAL_ONLY&&!localReady){$('feedback').textContent='행사 6종 전용 모델이 준비되지 않았어요. 관리자에게 알려 주세요.';return;}
   stopRound();const selectionToken=spinVersion;
   phase='loading-selection';updateButtons();
   remainingRerolls=Math.max(0,config.rerollCount);chosen=null;renderMission();
@@ -549,7 +549,7 @@ function topFourObjects(results){
  const raw=results.filter(x=>x&&x.key!=='__background__'&&Number.isFinite(x.score)&&x.score>0).slice(0,4);
  const sum=raw.reduce((acc,x)=>acc+x.score,0);
  const items=sum>0?raw.map(x=>({key:x.key,score:x.score/sum,rawScore:x.score})):[];
- const active=Boolean(items.length&&items[0].rawScore>=0.028&&bgScore<0.88);
+ const active=Boolean(items.length&&results[0]?.key!=='__background__'&&items[0].rawScore>bgScore);
  return {bgScore,items,active};
 }
 function showCandidates(candidates,kind,emptyMsg='AI 분석 대기 중'){
@@ -625,7 +625,7 @@ function readTarget(){
   const totalSum=[...scoreTotals.values()].reduce((a,b)=>a+b,0)||1;
   const winPct=Math.round((scoreTotals.get(chosen.key)||0)/totalSum*100);
   $('feedback').textContent=`${chosen.name} 1순위 확인 중 (${winPct}%) · ${(Math.min(holdMs,elapsed)/1000).toFixed(1)}/${(holdMs/1000).toFixed(1)}초`;
-  if(elapsed>=holdMs&&windowFrames.length>=2&&confirmedFrames>=2)finish(true);
+  if(elapsed>=holdMs&&windowFrames.length>=2&&confirmedFrames>=2&&frameTopIsTarget)finish(true);
   return true;
  }
  holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';
@@ -642,6 +642,7 @@ async function doPredict(){
  const useCustom=!useLocal&&config.mode!=='general'&&(testing||target?.kind==='custom');
  const useClip=!useLocal&&config.mode!=='custom'&&config.clipMode==='on'&&clip&&(testing||target?.kind==='open');
  let msgs=[],preds=[],custom=[],clips=[],locals=[];
+ if(LOCAL_ONLY&&!useLocal)throw Error('행사 전용 AI 미준비');
  if(useLocal){locals=await detectLocal($('video'));const {items,active}=topFourObjects(locals);if(active)msgs.push(...items.map(x=>`${displayName(x.key)} (${(x.score*100).toFixed(1)}%)`))}
  if(useCoco){try{const m=await loadCoco();preds=await m.detect($('video'),12,.25);msgs.push(...preds.slice(0,4).map(p=>`${displayName(p.class)} (${Math.round(p.score*100)}%)`))}catch(e){modelError('기본 AI',e);if(target?.kind==='coco')throw e}}
  if(useCustom){try{await loadCustom();if(knn.getNumClasses()>=2){const emb=tf.tidy(()=>mobile.infer($('video'),true));try{const pred=await knn.predictClass(emb,4);custom=Object.entries(pred.confidences).map(([classIndex,confidence])=>({classIndex,confidence})).sort((a,b)=>b.confidence-a.confidence);msgs.push(...custom.filter(p=>p.classIndex!=='__background__').slice(0,4).map(p=>`${classes.find(c=>c.id===p.classIndex)?.name||p.classIndex} (${Math.round(p.confidence*100)}%)`))}finally{emb.dispose()}}}catch(e){modelError('학습 AI',e);if(target?.kind==='custom')throw e}}
@@ -723,7 +724,7 @@ async function runDetection(){
  }
 }
 function switchTab(id){for(const el of document.querySelectorAll('.tab-body'))el.classList.toggle('hidden',el.id!==id);for(const b of document.querySelectorAll('.tabs button'))b.classList.toggle('active',b.dataset.tab===id);if(id==='training')renderTraining()}
-function renderObjects(){let groups={};for(const o of [...COCO,...OPEN]){let g=o.group+(o.kind==='open'?' (화면 중앙 물건 분류)':'');(groups[g]??=[]).push(o)}$('objectList').replaceChildren();for(const [group,objects] of Object.entries(groups)){let h=document.createElement('strong');h.style.gridColumn='1/-1';h.textContent=group;$('objectList').appendChild(h);for(const o of objects){let l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.checked=config.enabled.includes(o.key);i.onchange=()=>{if(i.checked)config.enabled.push(o.key);else config.enabled=config.enabled.filter(x=>x!==o.key);saveConfig();if(o.kind==='open'&&!localReady&&!LOCAL_ONLY){if(i.checked)warmupAI();else if(!OPEN.some(item=>config.enabled.includes(item.key))){stopOpenWorker();openFailure=null;showOpenStatus('확장 AI 사용 안 함','off')}}};l.append(i);if(ITEM_ICON_ASSETS[o.key]){const pic=document.createElement('img');pic.src=ITEM_ICON_ASSETS[o.key];pic.className='object-list-icon';pic.alt='';l.append(pic)}else l.append(document.createTextNode(o.emoji+' '));l.append(document.createTextNode(o.name));$('objectList').appendChild(l)}}}
+function renderObjects(){let groups={};for(const o of EVENT_ITEMS){let g='행사 전용 학습 물품 · 6종';(groups[g]??=[]).push(o)}$('objectList').replaceChildren();for(const [group,objects] of Object.entries(groups)){let h=document.createElement('strong');h.style.gridColumn='1/-1';h.textContent=group;$('objectList').appendChild(h);for(const o of objects){let l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.checked=config.enabled.includes(o.key);i.onchange=()=>{if(i.checked)config.enabled.push(o.key);else config.enabled=config.enabled.filter(x=>x!==o.key);saveConfig();if(o.kind==='open'&&!localReady&&!LOCAL_ONLY){if(i.checked)warmupAI();else if(!OPEN.some(item=>config.enabled.includes(item.key))){stopOpenWorker();openFailure=null;showOpenStatus('확장 AI 사용 안 함','off')}}};l.append(i);if(ITEM_ICON_ASSETS[o.key]){const pic=document.createElement('img');pic.src=ITEM_ICON_ASSETS[o.key];pic.className='object-list-icon';pic.alt='';l.append(pic)}else l.append(document.createTextNode(o.emoji+' '));l.append(document.createTextNode(o.name));$('objectList').appendChild(l)}}}
 function renderTraining(){let container=$('trainingList');container.replaceChildren();for(const c of classes){let row=document.createElement('div');row.className='train-row';let title=document.createElement('strong');title.textContent=`${c.name} (${c.count||0}장 · ${c.count>=MIN_SAMPLES?'예시 충족':'최소 '+MIN_SAMPLES+'장 필요'})`;let add=document.createElement('button');add.className='btn cyan';add.textContent='📷 현재 화면 학습';add.onclick=()=>trainSample(c.id);let toggle=document.createElement('button');toggle.className='btn secondary';toggle.textContent=c.enabled===false?'미션에 포함':'미션에서 제외';toggle.onclick=()=>{c.enabled=c.enabled===false;persistClasses();renderTraining()};let del=document.createElement('button');del.className='btn secondary';del.textContent='삭제';del.onclick=async()=>{
  if(!window.confirm('이 물품의 학습을 삭제할까요?'))return;
  if(!knn && !Number(c.count||0)){
@@ -792,7 +793,7 @@ function diagnosticReport(){
   ['영상 상태',track?`${track.readyState} / ${track.muted?'음소거됨':'정상'}`:'없음'],
   ['TensorFlow.js',window.tf?`로드됨${tf.getBackend?.()?' / '+tf.getBackend():''}`:'미로드 (미션 시작 시 다운로드)'],
   ['COCO-SSD 스크립트',window.cocoSsd?'로드됨':'미로드'],
-  ['전용 모델',localReady?`준비됨 (${localModelManifest?.labels?.length-1}종 / 자체 호스팅)`:'전용 가중치 미포함 · 기존 엔진 사용'],
+  ['전용 모델',localReady?`준비됨 (${localModelManifest?.labels?.length-1}종 / 자체 호스팅)`:'전용 가중치 미준비'],
   ['COCO 모델',model?'준비됨':'아직 준비 안 됨'],
   ['MobileNet·KNN',window.mobilenet&&window.knnClassifier?'스크립트 로드됨':'스크립트 미로드'],
   ['직접학습',knn?`${knn.getNumClasses()}개 분류 준비됨`:'아직 준비 안 됨'],
@@ -908,13 +909,13 @@ $('sfx').onchange=()=>{config.sfx=$('sfx').checked;saveConfig();refreshSoundUI()
 $('sfxVolume').oninput=()=>{config.sfxVolume=Number($('sfxVolume').value);saveConfig()};
 $('sfxTest').onclick=()=>{unlockSound();playSfx('success')};
 document.addEventListener('pointerdown',unlockSound,{once:true,passive:true});
-$('photoTarget').replaceChildren(...[...COCO,...OPEN].map(o=>new Option(o.name,o.key)));$('photoTarget').value='pencil';
+$('photoTarget').replaceChildren(...EVENT_ITEMS.map(o=>new Option(o.name,o.key)));$('photoTarget').value='pen';
 if(LOCAL_ONLY){
  for(const id of ['mode','clipMode','openModel'])$(id).closest('label').hidden=true;
  document.querySelector('[data-tab=training]').hidden=true;
  $('prepareOpenBtn').hidden=true;$('prepareAiBtn').hidden=true;
  $('general').querySelector('.hint').textContent='내장 전용 AI는 같은 사이트에서 한 번만 모델을 로드합니다. 외부 AI 서비스로 영상이나 사진을 보내지 않습니다. 카메라는 HTTPS 또는 localhost에서 허용하세요.';
- $('objects').querySelector('p').textContent='전용 AI가 지원하는 전체 38종 중 행사장에 준비된 물건만 활성화하세요.';
+ $('objects').querySelector('p').textContent='행사 전용 학습 물품 6종입니다. 룰렛에 사용할 물품만 선택하세요. 볼펜과 마카는 같은 펜으로 판별합니다.';
  $('objects').querySelector('.hint').textContent='물건을 화면 중앙에 크게 보여주세요. 실제 물품으로 정확도를 먼저 시험하세요.';
  $('tests').querySelector('p').textContent='카메라 또는 사진으로 내장 전용 AI의 상대 비교 점수를 확인할 수 있습니다.';
  $('tests').lastElementChild.textContent='같은 사이트에 포함된 전용 AI만 사용합니다. 외부 AI 모델로 전환하지 않습니다.';

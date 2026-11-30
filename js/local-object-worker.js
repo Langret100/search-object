@@ -32,7 +32,7 @@ async function classify(buffer){
  const output=await ortSession.run({input:new ort.Tensor('float32',data,[1,3,224,224])});
  const logits=output.logits?.data;if(!logits||logits.length!==manifest.labels.length||!Array.from(logits).every(Number.isFinite))throw Error('출력 라벨 개수 불일치');
  const m=Math.max(...logits),exps=Array.from(logits,x=>Math.exp(x-m)),sum=exps.reduce((a,b)=>a+b,0);
- return manifest.labels.map((key,i)=>({key,score:exps[i]/sum})).sort((a,b)=>b.score-a.score).slice(0,5);
+ return manifest.labels.map((key,i)=>({key,score:exps[i]/sum})).sort((a,b)=>b.score-a.score);
 }
 self.onmessage=e=>{
  const {id,type,manifest:incoming,buffer}=e.data||{};

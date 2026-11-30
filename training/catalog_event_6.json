@@ -1,0 +1,9 @@
+{
+  "pen": ["ballpoint pen stationery single pen", "felt tip marker pen whiteboard marker"],
+  "a4paper": ["blank white A4 printer paper sheet", "white office copy paper sheet on desk"],
+  "traffic_cone": ["school gymnasium orange plastic training traffic cone", "physical education sports tall conical marker cone"],
+  "cell phone": ["smartphone mobile phone on desk", "smartphone held in hand"],
+  "bottle": ["reusable drinking water bottle", "plastic drinking water bottle"],
+  "mouse": ["computer mouse wired", "computer mouse wireless"],
+  "__background__": ["empty gymnasium floor", "empty school desk", "empty classroom wall", "empty hands"]
+}
