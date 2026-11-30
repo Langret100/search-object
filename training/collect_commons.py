@@ -19,16 +19,19 @@ def accepted(meta):
     return any(w in cc for w in ['cc by','cc0','public domain','pd-']) and not any(w in cc for w in ['nc','nd','non-commercial'])
 
 def collect(cat,queries,dest,limit,session):
+    if getattr(session,'commons_blocked',False):return
     saved=0;seen=set();records=[]
     dest.mkdir(parents=True,exist_ok=True)
     saved=sum(1 for f in dest.glob('*.jpg') if f.name!='CONTACT_SHEET.jpg')
     for q in queries:
-      if saved>=limit:break
+      if saved>=limit or getattr(session,'commons_blocked',False):break
       params={'action':'query','format':'json','generator':'search','gsrsearch':q+' filetype:bitmap','gsrnamespace':6,'gsrlimit':50,'prop':'imageinfo','iiprop':'url|size|mime|extmetadata','iiurlwidth':600}
       try:
        response=session.get(BASE,params=params,timeout=22);response.raise_for_status();data=response.json()
        if 'error' in data: raise RuntimeError(data['error'])
       except Exception as ex:
+       if getattr(getattr(ex,'response',None),'status_code',None)==429:
+        session.commons_blocked=True;print('Commons rate limited; stop Commons requests for this run',flush=True);break
        print(f'[{cat}] search failed: {ex}');continue
       for page in data.get('query',{}).get('pages',{}).values():
        if saved>=limit:break
@@ -41,6 +44,7 @@ def collect(cat,queries,dest,limit,session):
        if not url or url in seen:continue
        seen.add(url)
        try:
+        time.sleep(1.0)
         response=session.get(url,timeout=25);response.raise_for_status();data=response.content
         if len(data)>5_000_000 or len(data)<2000:continue
         im=Image.open(io.BytesIO(data));im=ImageOps.exif_transpose(im).convert('RGB')
@@ -55,7 +59,10 @@ def collect(cat,queries,dest,limit,session):
            'license':m.get('LicenseShortName',{}).get('value',''), 'license_url':m.get('LicenseUrl',{}).get('value',''),
            'source_file':item.get('url'),'search':q,'status':'UNREVIEWED'})
         saved+=1
-       except Exception as ex: print(f'[{cat}] image failed: {str(ex)[:100]}')
+       except Exception as ex:
+        if getattr(getattr(ex,'response',None),'status_code',None)==429:
+         session.commons_blocked=True;print('Commons rate limited; stop Commons requests for this run',flush=True);break
+        print(f'[{cat}] image failed: {str(ex)[:100]}')
       time.sleep(.5)
     if records:
       with (dest/'ATTRIBUTIONS.jsonl').open('a') as file:
