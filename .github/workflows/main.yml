@@ -61,9 +61,25 @@ jobs:
         run: |
           python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r training/requirements.txt icrawler 'transformers>=4.48,<5'
+      - name: Restore previously collected photos
+        if: env.REUSED != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: training/candidates_event6
+          key: event6-photos-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            event6-photos-v2-
       - name: Collect and deduplicate six objects and background
+        id: collect_photos
         if: env.REUSED != 'true'
         run: python training/prepare_event6.py
+      - name: Preserve collected photos even if collection failed
+        if: ${{ !cancelled() && (steps.collect_photos.outcome == 'success' || steps.collect_photos.outcome == 'failure') }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: training/candidates_event6
+          key: event6-photos-v2-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Train and validate event6 (100 + 20 per class)
         if: env.REUSED != 'true'
         run: |
