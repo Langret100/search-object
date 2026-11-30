@@ -20,7 +20,11 @@ const OPEN=[
  ['traffic_cone','라바콘','주황색 삼각형 안전콘을 찾아서 보여줘!','🔺','an orange traffic cone'],
 ].map(a=>({key:a[0],name:a[1],desc:a[2],emoji:a[3],prompt:a[4],group:'확장 탐지 (추가 학습 없음)',kind:'open'}));
 const CLIP=OPEN; // Preserve older selection paths while removing CLIP inference.
-const RECOMMENDED=['pencil','pen','eraser','a4paper','bottle','box','jump_rope','basket','sports ball','shuttlecock','traffic_cone'];
+const PREVIOUS_RECOMMENDED=['pencil','pen','eraser','a4paper','bottle','box','jump_rope','basket','sports ball','shuttlecock','traffic_cone'];
+const RECOMMENDED=['pen','a4paper','traffic_cone','cell phone','bottle','mouse'];
+const RETRY_MESSAGE='아직 시간이 남았다면 물건을 바꾸거나 다시 찍어주세요.';
+const SUCCESS_MESSAGE='축하합니다! 도장을 받아가세요!';
+const SUCCESS_RETURN_MS=5000;
 const DEFAULT={mode:'general',clipMode:'on',openModel:'mobileclip',duration:60,hold:2.0,rerollCount:1,tts:true,sfx:true,sfxVolume:0.68,autoReturn:true,enabled:RECOMMENDED};
 const OPEN_DETECTOR_MODELS={mobileclip:'Xenova/mobileclip_s0'};
 const OPEN_MODEL_LABELS={mobileclip:'MobileCLIP-S0 (경량)'};
@@ -86,7 +90,11 @@ config.enabled=config.enabled.filter(x=>typeof x==='string');
 if(!['general','custom','hybrid'].includes(config.mode))config.mode='general';
 if(!['on','off'].includes(config.clipMode))config.clipMode='on';
 config.sfx=config.sfx!==false;config.sfxVolume=Math.min(1,Math.max(0,Number.isFinite(+config.sfxVolume)?+config.sfxVolume:.68));
-if(config.catalogVersion!==31){config.enabled=[...RECOMMENDED];config.clipMode='on';config.catalogVersion=31;saveConfig();}
+if(config.catalogVersion!==32){
+ const oldDefault=config.enabled.length===PREVIOUS_RECOMMENDED.length&&PREVIOUS_RECOMMENDED.every(key=>config.enabled.includes(key));
+ if(config.catalogVersion!==31||oldDefault){config.enabled=[...RECOMMENDED];config.clipMode='on';}
+ config.catalogVersion=32;saveConfig();
+}
 if(!Object.keys(OPEN_DETECTOR_MODELS).includes(config.openModel))config.openModel='mobileclip';
 config.duration=Number.isFinite(+config.duration)?Math.min(180,Math.max(15,+config.duration)):60;
 config.hold=Number.isFinite(+config.hold)?Math.min(3,Math.max(.2,+config.hold)):2.0;
@@ -112,7 +120,7 @@ function invalidatePredictions(){++latestPredictionId;lastPred=[];lastCustom=[];
 // Locally bundled original sound effects: no CDN, autoplay only after a player gesture.
 const SOUND_NAMES=['tap','spin_start','spin_tick','reroll','select','camera','recognize','warning30','warning10','error','fail','success','start'];
 const soundBank=new Map();
-for(const name of SOUND_NAMES){const a=new Audio(`assets/sfx/${name}.wav`);a.preload='auto';soundBank.set(name,a)}
+for(const name of SOUND_NAMES){const a=new Audio(`assets/sfx/${name}.wav${name==='success'?'?v=event1':''}`);a.preload='auto';soundBank.set(name,a)}
 let soundUnlocked=false;let lastSfxAt=0;
 function unlockSound(){if(soundUnlocked)return;soundUnlocked=true;const a=soundBank.get('tap');if(a){const wasMuted=a.muted;a.muted=true;try{const p=a.play();if(p&&p.then)p.then(()=>{a.pause();a.currentTime=0;a.muted=wasMuted}).catch(()=>{a.muted=wasMuted})}catch{a.muted=wasMuted}}}
 function playSfx(name,volume=1){
@@ -174,7 +182,7 @@ function pool(){
   const trained=config.mode==='general'?[]:classes.filter(c=>c.enabled!==false&&(knn?.getClassExampleCount()?.[c.id]||0)>=MIN_SAMPLES&&backgrounds>=MIN_SAMPLES).map(c=>({...c,key:c.id,kind:'custom'}));
   return [...regular,...extensions,...trained];
 }
-function updateButtons(){for(let id of ['startBtn','rerollBtn','confirmBtn','resetBtn'])$(id).classList.add('hidden');if(phase==='idle'||phase==='finished')$('startBtn').classList.remove('hidden');if(phase==='selection'){$('confirmBtn').classList.remove('hidden');if(remainingRerolls>0&&pool().length>1){$('rerollBtn').classList.remove('hidden');$('rerollBtn').textContent=`↻ 다시? (${remainingRerolls}/${config.rerollCount})`}}if(phase==='playing')$('resetBtn').classList.remove('hidden')}
+function updateButtons(){for(let id of ['startBtn','rerollBtn','confirmBtn','resetBtn'])$(id).classList.add('hidden');if(phase==='idle')$('startBtn').classList.remove('hidden');if(phase==='selection'){$('confirmBtn').classList.remove('hidden');if(remainingRerolls>0&&pool().length>1){$('rerollBtn').classList.remove('hidden');$('rerollBtn').textContent=`↻ 다시? (${remainingRerolls}/${config.rerollCount})`}}if(phase==='playing')$('resetBtn').classList.remove('hidden')}
 function pick(exclude){let choices=pool().filter(o=>o.key!==exclude);if(!choices.length)choices=pool();if(!choices.length){setSpeech('관리자 설정에서 미션 물품을 골라줘!',true);$('settings').showModal();switchTab('objects');return}chosen=choices[Math.floor(Math.random()*choices.length)];renderMission();}
 function cancelSpin(){
  ++spinVersion;
@@ -236,7 +244,7 @@ function spin(exclude){
 }
 async function startSelection(){
   if(localPreload){$('feedback').textContent='AI 준비 확인 중…';await localPreload;}
-  if(!['idle','finished'].includes(phase))return;
+  if(phase!=='idle')return;
   if(LOCAL_ONLY&&!localReady){$('feedback').textContent='전용 AI 파일이 누락되었거나 손상되었어요. 관리자에게 알려 주세요.';return;}
   stopRound();const selectionToken=spinVersion;
   phase='loading-selection';updateButtons();
@@ -296,8 +304,17 @@ function pauseForInferenceError(message){
 
 function stopRound(){invalidatePredictions();lastVideoTime=-1;lastPredictedVideoTime=-1;activeInferenceSince=0;lastInferenceAt=0;lastPred=[];lastCustom=[];lastClip=[];recentVotes=[];cancelSpin();stopTimer();if(returnTimeout){clearTimeout(returnTimeout);returnTimeout=null}holdStart=0;holdKey='';confirmedFrames=0;$('progressFill').style.width='0%'}
 function confetti(){let el=$('confetti');el.replaceChildren();const colors=['#ffce19','#46e6ff','#fd51bd','#76fb86','#fff'];for(let i=0;i<125;i++){let p=document.createElement('div');p.className='particle';p.style.setProperty('--x',Math.random()*100+'%');p.style.setProperty('--dx',(Math.random()-.5)*300+'px');p.style.setProperty('--rot',Math.random()*180+'deg');p.style.setProperty('--dur',(1.6+Math.random()*2.4)+'s');p.style.setProperty('--color',colors[Math.floor(Math.random()*colors.length)]);p.style.animationDelay=(Math.random()*1.3)+'s';el.appendChild(p)}}
-function finish(win){if(phase!=='playing')return;phase='finished';stopRound();robot(win?'success':'fail');playSfx(win?'success':'fail');$('resultMedal').textContent=win?'🏆':'⏰';$('resultTitle').textContent=win?'성공!':'시간 초과!';$('resultDetail').textContent=win?`${chosen.name} 찾기 성공! 멋진 탐정이야!`:'괜찮아! 다시 도전해 보자!';$('result').classList.remove('hidden');if(win)confetti();setSpeech(win?'성공! 정답이야! 정말 잘 찾았어!':'아쉽다! 시간이 끝났어. 괜찮아, 다음엔 꼭 찾아보자!',true);updateButtons();if(config.autoReturn)returnTimeout=setTimeout(resetGame,7000)}
-function resetGame(){stopRound();$('detected').textContent='아직 없음';showCandidates([],'relative');$('engineStatus').textContent=camReady?'카메라 연결됨':'카메라 대기';phase='idle';chosen=null;remainingRerolls=config.rerollCount;renderMission();$('result').classList.add('hidden');$('clock').textContent=fmt(config.duration);$('clock').parentElement.classList.remove('urgent');$('feedback').textContent='미션을 뽑고 물건을 카메라에 보여줘!';robot('idle');setSpeech('다음 탐정 준비! 미션을 뽑아 보자!',true);updateButtons()}
+function finish(win){
+ if(phase!=='playing')return;
+ phase='finished';stopRound();robot(win?'success':'fail');playSfx(win?'success':'fail');
+ $('resultMedal').textContent=win?'🏆':'⏰';$('resultTitle').textContent=win?'성공!':'시간 초과!';
+ $('resultDetail').textContent=win?SUCCESS_MESSAGE:'괜찮아! 다시 도전해 보자!';
+ $('confetti').replaceChildren();$('result').classList.remove('hidden');
+ if(win)confetti();
+ setSpeech(win?SUCCESS_MESSAGE:'아쉽다! 시간이 끝났어. 괜찮아, 다음엔 꼭 찾아보자!',true);updateButtons();
+ if(win||config.autoReturn)returnTimeout=setTimeout(resetGame,win?SUCCESS_RETURN_MS:7000);
+}
+function resetGame(){stopRound();$('detected').textContent='아직 없음';showCandidates([],'relative');$('engineStatus').textContent=camReady?'카메라 연결됨':'카메라 대기';phase='idle';chosen=null;remainingRerolls=config.rerollCount;renderMission();$('result').classList.add('hidden');$('confetti').replaceChildren();$('clock').textContent=fmt(config.duration);$('clock').parentElement.classList.remove('urgent');$('feedback').textContent='미션을 뽑고 물건을 카메라에 보여줘!';robot('idle');setSpeech('다음 탐정 준비! 미션을 뽑아 보자!',true);updateButtons()}
 function fmt(t){return `${String(Math.floor(t/60)).padStart(2,'0')}:${String(t%60).padStart(2,'0')}`}
 function modelError(where,e){console.error(where,e);$('engineStatus').textContent=`${where} 불러오기 실패`;if(phase==='playing')$('feedback').textContent='AI 모델을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.'}
 async function loadCoco(){
@@ -558,6 +575,7 @@ function localAccept(results,key){
 function readTarget(){
  if(!chosen||phase!=='playing'||performance.now()-lastInferenceAt>PREDICTION_STALE_MS)return false;
  const now=performance.now(),holdMs=Math.max(400,config.hold*1000);
+ if(now>=timerDeadline){finish(false);return false;}
  let candidates=[];
  if(localReady&&localLabels.has(chosen.key)){
   const {items,active}=topFourObjects(lastLocal);
@@ -588,8 +606,7 @@ function readTarget(){
    holdKey=chosen.key;holdStart=now;confirmedFrames=1;lastPositiveAt=now;playSfx('recognize',.35);
   }else{
    holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';
-   const curTop=candidates[0]?`현재 1순위: ${displayName(candidates[0].key)}`:'화면 중앙에 물건을 크게 보여줘!';
-   $('feedback').textContent=`찾을 물건: ${chosen.name} · ${curTop}`;
+   $('feedback').textContent=RETRY_MESSAGE;
    return false;
   }
  }else{
@@ -612,7 +629,7 @@ function readTarget(){
   return true;
  }
  holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';
- $('feedback').textContent=`찾을 물건: ${chosen.name} · ${windowWinner?`현재 1순위: ${displayName(windowWinner)}`:'화면 중앙에 크게 보여줘!'}`;
+ $('feedback').textContent=RETRY_MESSAGE;
  return false;
 }
 async function doPredict(){
