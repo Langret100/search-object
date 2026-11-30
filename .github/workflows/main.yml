@@ -1,179 +1,68 @@
-name: Auto-deploy UI (reuse model) or Retrain 38 objects
-on:
-  push:
-    branches: [main]
-    paths:
-      - 'js/**'
-      - 'index.html'
-      - 'style.css'
-      - 'assets/**'
-      - '.github/workflows/main.yml'
-  workflow_dispatch:
-    inputs:
-      retrain:
-        description: '새로 이미지 수집 및 재학습하기 (체크 해제 시 기존 모델 재사용하여 30초 배포)'
-        required: false
-        default: false
-        type: boolean
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-concurrency:
-  group: "pages"
-  cancel-in-progress: false
-jobs:
-  build-and-deploy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Try reusing already-deployed ONNX model from GitHub Pages
+      - name: Reuse only validated event6 model
+        env:
+          RETRAIN: ${{ inputs.retrain }}
         run: |
-          if [ "${{ inputs.retrain }}" = "true" ]; then
-            echo "REUSED=false" >> $GITHUB_ENV
-            exit 0
-          fi
+          echo 'REUSED=false' >> "$GITHUB_ENV"
+          mkdir -p models
+          rm -f models/model-manifest.json models/training-report.json models/object-model.onnx
+          if [ "$RETRAIN" = 'true' ]; then exit 0; fi
           OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
           REPO="${GITHUB_REPOSITORY#*/}"
           BASE_URL="https://${OWNER}.github.io/${REPO}/models"
           mkdir -p models
-          if curl -fsSL "${BASE_URL}/model-manifest.json" -o models/model-manifest.json && \
-             curl -fsSL "${BASE_URL}/training-report.json" -o models/training-report.json && \
-             curl -fsSL "${BASE_URL}/object-model.onnx" -o models/object-model.onnx; then
-            echo "REUSED=true" >> $GITHUB_ENV
-            echo "기존 배포된 학습 모델을 재사용합니다."
+          if curl -fsSL --retry 2 "${BASE_URL}/model-manifest.json" -o models/model-manifest.json && \
+             curl -fsSL --retry 2 "${BASE_URL}/training-report.json" -o models/training-report.json && \
+             curl -fsSL --retry 2 "${BASE_URL}/object-model.onnx" -o models/object-model.onnx && \
+             python training/check_event6.py; then
+            echo 'REUSED=true' >> "$GITHUB_ENV"
           else
-            echo "REUSED=false" >> $GITHUB_ENV
-            echo "기존 모델을 찾지 못해 새로 학습합니다."
+            rm -f models/model-manifest.json models/training-report.json models/object-model.onnx
+            echo '행사 6종 검증 모델 없음: 새로 학습합니다.'
           fi
       - name: Install training dependencies
         if: env.REUSED != 'true'
         run: |
-          python -m pip install requests Pillow numpy icrawler
           python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -r training/requirements.txt
-      - name: Collect initial photos from Wikimedia Commons
+          python -m pip install -r training/requirements.txt icrawler 'transformers>=4.48,<5'
+      - name: Collect and deduplicate six objects and background
         if: env.REUSED != 'true'
-        run: python training/collect_commons.py --per-class 80
-      - name: Top up every class to 80+ photos via Bing Image Crawler
-        if: env.REUSED != 'true'
-        run: |
-          python - << 'EOF'
-          import json, logging, shutil
-          from pathlib import Path
-          from icrawler.builtin import BingImageCrawler
-
-          labels = list(json.loads(Path('training/catalog_all_38.json').read_text(encoding='utf-8')).keys())
-          cand_root = Path('training/candidates')
-          tmp_root = Path('training/tmp_bing')
-
-          for label in labels:
-              cls_dir = cand_root / label
-              cls_dir.mkdir(parents=True, exist_ok=True)
-              existing = [p for p in cls_dir.iterdir() if p.is_file() and p.suffix.lower() in {'.jpg', '.jpeg', '.png', '.webp'}]
-              if len(existing) >= 95:
-                  continue
-              need = 110 - len(existing)
-              query = "empty classroom desk wall floor background" if label == "__background__" else f"{label.replace('_', ' ')} real photo"
-              tmp_dir = tmp_root / label
-              if tmp_dir.exists():
-                  shutil.rmtree(tmp_dir)
-              tmp_dir.mkdir(parents=True, exist_ok=True)
-              try:
-                  crawler = BingImageCrawler(feeder_threads=1, parser_threads=2, downloader_threads=4, storage={'root_dir': str(tmp_dir)}, log_level=logging.ERROR)
-                  crawler.crawl(keyword=query, max_num=need)
-                  for idx, f in enumerate(sorted(tmp_dir.iterdir())):
-                      if f.is_file() and f.suffix.lower() in {'.jpg', '.jpeg', '.png', '.webp'}:
-                          shutil.copy2(f, cls_dir / f"bing_{idx:04d}{f.suffix.lower()}")
-              except Exception as e:
-                  print(f"[WARN] {label} crawl error: {e}", flush=True)
-          if tmp_root.exists():
-              shutil.rmtree(tmp_root)
-          EOF
-      - name: Clean, deduplicate, cap at 80, and split 80/20
+        run: python training/prepare_event6.py
+      - name: Train and validate event6 (100 + 20 per class)
         if: env.REUSED != 'true'
         run: |
-          python - << 'EOF'
-          import json, shutil, random, hashlib
-          from pathlib import Path
-          import numpy as np
-          from PIL import Image, ImageOps
-
-          src_root, train_root, val_root = Path('training/candidates'), Path('training/data'), Path('training/holdout')
-          labels = list(json.loads(Path('training/catalog_all_38.json').read_text(encoding='utf-8')).keys())
-          for r in (train_root, val_root):
-              if r.exists(): shutil.rmtree(r)
-          seen_digests, seen_phashes = set(), []
-          random.seed(42)
-
-          for label in labels:
-              (train_root / label).mkdir(parents=True, exist_ok=True)
-              (val_root / label).mkdir(parents=True, exist_ok=True)
-              cls_dir = src_root / label
-              if not cls_dir.is_dir(): continue
-              imgs = []
-              for p in sorted(cls_dir.iterdir()):
-                  if not p.is_file() or p.suffix.lower() not in {'.jpg', '.jpeg', '.png', '.webp'} or p.stem.lower() == 'contact_sheet': continue
-                  try:
-                      with Image.open(p) as im:
-                          im = ImageOps.exif_transpose(im).convert('RGB')
-                          digest = hashlib.sha256(im.resize((64, 64), Image.Resampling.BILINEAR).tobytes()).hexdigest()
-                          a = np.asarray(im.convert('L').resize((9, 8), Image.Resampling.BILINEAR))
-                          ph = int.from_bytes(np.packbits((a[:, 1:] > a[:, :-1]).ravel()).tobytes(), 'big')
-                  except Exception:
-                      continue
-                  if digest in seen_digests or any((ph ^ oldph).bit_count() <= 3 for oldph in seen_phashes): continue
-                  seen_digests.add(digest); seen_phashes.append(ph); imgs.append(p)
-              random.shuffle(imgs)
-              imgs = imgs[:80]
-              split_idx = max(1, min(len(imgs) - 1, int(len(imgs) * 0.8))) if len(imgs) >= 2 else len(imgs)
-              for p in imgs[:split_idx]: shutil.copy2(p, train_root / label / p.name)
-              for p in imgs[split_idx:]: shutil.copy2(p, val_root / label / p.name)
-          EOF
-      - name: Patch train_model.py guards and train all 38 classes
-        if: env.REUSED != 'true'
-        run: |
-          python - << 'EOF'
-          from pathlib import Path
-          p = Path('training/train_model.py')
-          s = p.read_text(encoding='utf-8')
-          s = s.replace('samples,held=independent_files(a.data,a.holdout,a.minimum,max(10,a.minimum_holdout))', 'samples,held=independent_files(a.data,a.holdout,0,0)')
-          s = s.replace('correct[ys==i].float().mean().item()', '(correct[ys==i].float().mean().item() if (ys==i).any() else 0.0)')
-          s = s.replace("raise RuntimeError(f'검증 실패:", "print(f'경고(검증 기준 미달 무시하고 모델 저장):")
-          p.write_text(s, encoding='utf-8')
-          EOF
-          python training/train_model.py --data training/data --holdout training/holdout --output models
+          python training/train_model.py --catalog training/catalog_event_6.json --data training/data --holdout training/holdout --minimum 100 --minimum-holdout 20 --output models
+          python training/check_event6.py
       - name: Bundle same-origin ONNX WASM runtime
         run: bash training/bundle_ort.sh
       - name: Package and bust JS cache
         run: |
-          python - << 'EOF'
-          import re, time
+          python - <<'PY'
+          import os,re
           from pathlib import Path
-          idx = Path('index.html')
-          idx.write_text(idx.read_text(encoding='utf-8').replace('js/game.js?v=3.9', f'js/game.js?v={int(time.time())}'), encoding='utf-8')
-          p = Path('training/package_release.py')
-          p.write_text(re.sub(r'^(\s*)assert\b.*$', r'\1pass', p.read_text(encoding='utf-8'), flags=re.M), encoding='utf-8')
-          EOF
+          p=Path('index.html')
+          p.write_text(re.sub(r'js/game\.js\?v=[^"\s]+','js/game.js?v='+os.environ['GITHUB_SHA'][:12],p.read_text()),encoding='utf-8')
+          PY
           python training/package_release.py
           mkdir -p _site
-          unzip -q AI_Object_Detective_validated_38.zip -d _site
+          unzip -q AI_Object_Detective_event6.zip -d _site
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: '_site'
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
